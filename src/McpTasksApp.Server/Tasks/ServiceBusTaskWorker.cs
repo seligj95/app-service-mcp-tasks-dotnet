@@ -71,7 +71,7 @@ public sealed class ServiceBusTaskWorker : BackgroundService
         }
     }
 
-    private async Task ProcessMessageAsync(ProcessMessageEventArgs args)
+    internal async Task ProcessMessageAsync(ProcessMessageEventArgs args)
     {
         TaskWorkItem? workItem;
         try
@@ -135,7 +135,7 @@ public sealed class ServiceBusTaskWorker : BackgroundService
             await args.CompleteMessageAsync(args.Message, args.CancellationToken).ConfigureAwait(false);
             _logger.LogInformation("Task {TaskId} completed successfully", workItem.TaskId);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException ex)
         {
             // A durable tool observes cancellation cooperatively by polling the store (see
             // DurableToolExecutionContext.IsCancelledAsync) and throws OperationCanceledException on its
@@ -165,9 +165,10 @@ public sealed class ServiceBusTaskWorker : BackgroundService
                     // to shutdown/lock loss. Treat this the same as any other unexpected failure so it
                     // still respects the queue's retry/dead-letter policy instead of looping forever.
                     _logger.LogError(
+                        ex,
                         "Task {TaskId} threw OperationCanceledException with no recognized cause (delivery count {DeliveryCount})",
                         workItem.TaskId, args.Message.DeliveryCount);
-                    await HandleUnexpectedFailureAsync(args, workItem.TaskId, -32603, "Operation was cancelled for an unrecognized reason.").ConfigureAwait(false);
+                    await HandleUnexpectedFailureAsync(args, workItem.TaskId, -32603, ex.Message).ConfigureAwait(false);
                     break;
             }
         }
