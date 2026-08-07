@@ -1,0 +1,35 @@
+# Build artifacts
+bin/
+obj/
+out/
+*.user
+*.suo
+
+# azd environment (contains subscription IDs, resource names, endpoints, secrets)
+.azure/
+
+# Local settings / secrets
+# NOTE: src/McpTasksApp.Server/appsettings.Development.json IS tracked - it only contains the
+# well-known, public Azurite dev connection string ("UseDevelopmentStorage=true") and an empty
+# Service Bus placeholder, never a real secret. Use `dotnet user-secrets` for anything real.
+appsettings.*.local.json
+local.settings.json
+*.env
+.env
+.env.*
+
+# Logs and deployment output that may contain real resource identifiers
+*.log
+deployment-outputs*.json
+azd-*.txt
+
+# OS / editor
+.DS_Store
+.vs/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+
+# Test results
+TestResults/
+coverage/*.xml
