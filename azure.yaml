@@ -1,0 +1,10 @@
+# azd project file - durable MCP Tasks on Azure App Service.
+# See README.md for the full architecture and deployment walkthrough.
+name: app-service-mcp-tasks-dotnet
+metadata:
+  template: app-service-mcp-tasks-dotnet@0.1.0
+services:
+  server:
+    project: src/McpTasksApp.Server
+    host: appservice
+    language: dotnet
