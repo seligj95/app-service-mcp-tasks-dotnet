@@ -114,13 +114,11 @@ public sealed class AzureTableMcpTaskStore : IMcpTaskStore
     /// <inheritdoc />
     public async Task<bool> SetCancelledAsync(string taskId, CancellationToken cancellationToken = default)
     {
-        var updated = false;
-        await UpdateIfNotTerminalAsync(taskId, entity =>
+        var outcome = await UpdateIfNotTerminalAsync(taskId, entity =>
         {
             entity.Status = "cancelled";
-            updated = true;
         }, cancellationToken).ConfigureAwait(false);
-        return updated;
+        return outcome == GuardedUpdateOutcome.Applied;
     }
 
     /// <summary>
@@ -142,51 +140,90 @@ public sealed class AzureTableMcpTaskStore : IMcpTaskStore
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// Guarded against resurrecting a terminal task: if the task has already reached
+    /// <c>completed</c>/<c>failed</c>/<c>cancelled</c> (e.g. a client called <c>tasks/cancel</c> while the
+    /// worker was mid-execution, racing with this approval-gate call), this silently no-ops rather than
+    /// unconditionally moving the row back to <c>input_required</c>. The tool's own cooperative
+    /// cancellation check (<see cref="DurableToolExecutionContext.IsCancelledAsync"/>) observes the
+    /// still-terminal state on its very next poll and stops waiting.
+    /// </remarks>
     public async Task SetInputRequestsAsync(string taskId, IDictionary<string, InputRequest> inputRequests, CancellationToken cancellationToken = default)
     {
-        var entity = await TryGetEntityAsync(taskId, cancellationToken).ConfigureAwait(false)
-            ?? throw new InvalidOperationException($"Unknown task '{taskId}'.");
-
-        var existing = DeserializeOrEmpty<InputRequest>(entity.InputRequestsJson);
-        foreach (var (key, value) in inputRequests)
+        var outcome = await UpdateIfNotTerminalAsync(taskId, entity =>
         {
-            existing[key] = value;
+            var existing = DeserializeOrEmpty<InputRequest>(entity.InputRequestsJson);
+            foreach (var (key, value) in inputRequests)
+            {
+                existing[key] = value;
+            }
+
+            entity.InputRequestsJson = JsonSerializer.Serialize(existing, JsonOptions);
+            entity.Status = "input_required";
+        }, cancellationToken).ConfigureAwait(false);
+
+        if (outcome == GuardedUpdateOutcome.NotFound)
+        {
+            throw new InvalidOperationException($"Unknown task '{taskId}'.");
         }
 
-        entity.InputRequestsJson = JsonSerializer.Serialize(existing, JsonOptions);
-        entity.Status = "input_required";
-        entity.LastUpdatedAt = DateTimeOffset.UtcNow;
-        await TryReplaceAsync(entity, cancellationToken).ConfigureAwait(false);
+        // Terminal or ConflictExhausted: the task already reached (or concurrently reached) a terminal
+        // state. Do not resurrect it into input_required - see remarks above.
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// Guarded against resurrecting a terminal task: if the task has already reached
+    /// <c>completed</c>/<c>failed</c>/<c>cancelled</c> by the time this <c>tasks/update</c> resolution is
+    /// durably applied (e.g. a stale/duplicate <c>tasks/update</c> call, or a race with <c>tasks/cancel</c>
+    /// against a different App Service instance), this silently no-ops rather than unconditionally moving
+    /// the row back to <c>working</c>/<c>input_required</c>. No <see cref="InputResponseReceived"/> event
+    /// is raised in that case either, since nothing should still be waiting on a terminal task.
+    /// </remarks>
     public async Task ResolveInputRequestsAsync(string taskId, IDictionary<string, InputResponse> inputResponses, CancellationToken cancellationToken = default)
     {
-        var entity = await TryGetEntityAsync(taskId, cancellationToken).ConfigureAwait(false)
-            ?? throw new InvalidOperationException($"Unknown task '{taskId}'.");
+        var appliedResponses = new List<(string Key, InputResponse Response)>();
 
-        var pending = DeserializeOrEmpty<InputRequest>(entity.InputRequestsJson);
-        var resolved = DeserializeOrEmpty<InputResponse>(entity.InputResponsesJson);
-
-        foreach (var (key, response) in inputResponses)
+        var outcome = await UpdateIfNotTerminalAsync(taskId, entity =>
         {
-            if (pending.Remove(key))
+            // The mutate delegate may run more than once (once per optimistic-concurrency retry
+            // attempt), so recompute from this attempt's freshly-fetched entity each time.
+            appliedResponses.Clear();
+
+            var pending = DeserializeOrEmpty<InputRequest>(entity.InputRequestsJson);
+            var resolved = DeserializeOrEmpty<InputResponse>(entity.InputResponsesJson);
+
+            foreach (var (key, response) in inputResponses)
             {
-                // Persist the actual response payload so a worker polling from a *different* App
-                // Service instance than the one handling this tasks/update call can retrieve it.
-                // The stock IMcpTaskStore contract only relays this via the in-memory
-                // InputResponseReceived event, which is invisible across instances.
-                resolved[key] = response;
+                if (pending.Remove(key))
+                {
+                    // Persist the actual response payload so a worker polling from a *different* App
+                    // Service instance than the one handling this tasks/update call can retrieve it.
+                    // The stock IMcpTaskStore contract only relays this via the in-memory
+                    // InputResponseReceived event, which is invisible across instances.
+                    resolved[key] = response;
+                    appliedResponses.Add((key, response));
+                }
             }
+
+            entity.InputRequestsJson = JsonSerializer.Serialize(pending, JsonOptions);
+            entity.InputResponsesJson = JsonSerializer.Serialize(resolved, JsonOptions);
+            entity.Status = pending.Count == 0 ? "working" : "input_required";
+        }, cancellationToken).ConfigureAwait(false);
+
+        if (outcome == GuardedUpdateOutcome.NotFound)
+        {
+            throw new InvalidOperationException($"Unknown task '{taskId}'.");
         }
 
-        entity.InputRequestsJson = JsonSerializer.Serialize(pending, JsonOptions);
-        entity.InputResponsesJson = JsonSerializer.Serialize(resolved, JsonOptions);
-        entity.Status = pending.Count == 0 ? "working" : "input_required";
-        entity.LastUpdatedAt = DateTimeOffset.UtcNow;
-        await TryReplaceAsync(entity, cancellationToken).ConfigureAwait(false);
+        if (outcome != GuardedUpdateOutcome.Applied)
+        {
+            // Terminal or ConflictExhausted: don't resurrect the task, and don't fire the in-memory
+            // event for a response nobody is (or should be) waiting on anymore.
+            return;
+        }
 
-        foreach (var (key, response) in inputResponses)
+        foreach (var (key, response) in appliedResponses)
         {
             // Best-effort, same-process notification for callers co-located with the waiter
             // (e.g. a local integration test, or a worker instance that happens to be the one
@@ -225,31 +262,68 @@ public sealed class AzureTableMcpTaskStore : IMcpTaskStore
         }
     }
 
-    private async Task UpdateIfNotTerminalAsync(string taskId, Action<McpTaskEntity> mutate, CancellationToken cancellationToken)
+    private async Task<GuardedUpdateOutcome> UpdateIfNotTerminalAsync(string taskId, Action<McpTaskEntity> mutate, CancellationToken cancellationToken, int maxAttempts = 3)
     {
-        var entity = await TryGetEntityAsync(taskId, cancellationToken).ConfigureAwait(false);
-        if (entity is null || IsTerminal(entity.Status))
+        for (var attempt = 0; attempt < maxAttempts; attempt++)
         {
-            return;
+            var entity = await TryGetEntityAsync(taskId, cancellationToken).ConfigureAwait(false);
+            if (entity is null)
+            {
+                return GuardedUpdateOutcome.NotFound;
+            }
+
+            if (IsTerminal(entity.Status))
+            {
+                return GuardedUpdateOutcome.Terminal;
+            }
+
+            mutate(entity);
+            entity.LastUpdatedAt = DateTimeOffset.UtcNow;
+
+            if (await TryReplaceAsync(entity, cancellationToken).ConfigureAwait(false))
+            {
+                return GuardedUpdateOutcome.Applied;
+            }
+
+            // ETag conflict (412): a competing writer (e.g. a concurrent tasks/cancel, or another
+            // ServiceBusTaskWorker delivery) changed the row between our read and write. Re-read the
+            // fresh state and retry - critically, this re-checks IsTerminal(entity.Status) against the
+            // *new* row, so a task that became terminal in that window is correctly detected rather than
+            // blindly overwritten on a naive retry.
         }
 
-        mutate(entity);
-        entity.LastUpdatedAt = DateTimeOffset.UtcNow;
-        await TryReplaceAsync(entity, cancellationToken).ConfigureAwait(false);
+        return GuardedUpdateOutcome.ConflictExhausted;
     }
 
-    private async Task TryReplaceAsync(McpTaskEntity entity, CancellationToken cancellationToken)
+    private async Task<bool> TryReplaceAsync(McpTaskEntity entity, CancellationToken cancellationToken)
     {
         try
         {
             // Optimistic concurrency via ETag: if another instance updated the row concurrently
             // this throws 412 and the caller's next poll/attempt will read fresh state.
             await _table.UpdateEntityAsync(entity, entity.ETag, TableUpdateMode.Replace, cancellationToken).ConfigureAwait(false);
+            return true;
         }
         catch (RequestFailedException ex) when (ex.Status == 412)
         {
             _logger.LogWarning("Concurrent update detected for task {TaskId}; a competing writer already applied a change", entity.RowKey);
+            return false;
         }
+    }
+
+    private enum GuardedUpdateOutcome
+    {
+        /// <summary>The mutation was applied and durably persisted.</summary>
+        Applied,
+
+        /// <summary>No task exists with the given id.</summary>
+        NotFound,
+
+        /// <summary>The task was already in a terminal state; the mutation was intentionally skipped.</summary>
+        Terminal,
+
+        /// <summary>Every retry attempt hit a concurrent-write (ETag) conflict; the mutation was dropped.</summary>
+        ConflictExhausted,
     }
 
     private static bool IsTerminal(string status) => status is "completed" or "failed" or "cancelled";

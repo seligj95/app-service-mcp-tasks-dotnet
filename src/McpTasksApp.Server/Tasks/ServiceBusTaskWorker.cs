@@ -135,20 +135,40 @@ public sealed class ServiceBusTaskWorker : BackgroundService
             await args.CompleteMessageAsync(args.Message, args.CancellationToken).ConfigureAwait(false);
             _logger.LogInformation("Task {TaskId} completed successfully", workItem.TaskId);
         }
-        catch (OperationCanceledException) when (args.CancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
-            // Distinguish "client asked to cancel" (already reflected in the store by tasks/cancel) from
-            // "the host is shutting down" (message goes back to the queue for another instance to pick up).
+            // A durable tool observes cancellation cooperatively by polling the store (see
+            // DurableToolExecutionContext.IsCancelledAsync) and throws OperationCanceledException on its
+            // own initiative - this does NOT cancel args.CancellationToken. That token is only ever
+            // cancelled by the Service Bus SDK itself, on host shutdown or message-lock loss. The two
+            // causes must be told apart: a client-requested cancellation (already durably reflected as
+            // McpTaskStatus.Cancelled in the store) is an expected, successful outcome and must complete
+            // the queue message cleanly with no failure logging, abandon, or dead-lettering - none of
+            // which would move the task record further anyway (SetFailedAsync/SetCancelledAsync are both
+            // guarded against overwriting an already-terminal task).
             var current = await _store.GetTaskAsync(workItem.TaskId, CancellationToken.None).ConfigureAwait(false);
-            if (current?.Status == McpTaskStatus.Cancelled)
+            switch (ClassifyOperationCanceled(current?.Status, args.CancellationToken.IsCancellationRequested))
             {
-                _logger.LogInformation("Task {TaskId} cancelled by client request", workItem.TaskId);
-                await args.CompleteMessageAsync(args.Message, CancellationToken.None).ConfigureAwait(false);
-            }
-            else
-            {
-                _logger.LogWarning("Task {TaskId} execution interrupted by host shutdown; abandoning for retry", workItem.TaskId);
-                await args.AbandonMessageAsync(args.Message, cancellationToken: CancellationToken.None).ConfigureAwait(false);
+                case CancellationCause.ClientRequested:
+                    _logger.LogInformation("Task {TaskId} cancelled by client request", workItem.TaskId);
+                    await args.CompleteMessageAsync(args.Message, CancellationToken.None).ConfigureAwait(false);
+                    break;
+
+                case CancellationCause.HostShutdownOrLockLoss:
+                    _logger.LogWarning("Task {TaskId} execution interrupted by host shutdown or message-lock loss; abandoning for retry", workItem.TaskId);
+                    await args.AbandonMessageAsync(args.Message, cancellationToken: CancellationToken.None).ConfigureAwait(false);
+                    break;
+
+                case CancellationCause.Unexpected:
+                default:
+                    // Neither a recognized client cancellation nor a token cancellation we can attribute
+                    // to shutdown/lock loss. Treat this the same as any other unexpected failure so it
+                    // still respects the queue's retry/dead-letter policy instead of looping forever.
+                    _logger.LogError(
+                        "Task {TaskId} threw OperationCanceledException with no recognized cause (delivery count {DeliveryCount})",
+                        workItem.TaskId, args.Message.DeliveryCount);
+                    await HandleUnexpectedFailureAsync(args, workItem.TaskId, -32603, "Operation was cancelled for an unrecognized reason.").ConfigureAwait(false);
+                    break;
             }
         }
         catch (Exception ex)
@@ -158,15 +178,51 @@ public sealed class ServiceBusTaskWorker : BackgroundService
             // Let Service Bus's own retry policy govern redelivery: abandon so the broker redelivers up
             // to the queue's configured maxDeliveryCount, after which it auto-dead-letters the message.
             // Only mark the task itself Failed once we know no further retries will occur.
-            if (args.Message.DeliveryCount >= GetMaxDeliveryCountHint(args))
-            {
-                await _store.SetFailedAsync(workItem.TaskId, ToErrorElement(-32603, ex.Message), CancellationToken.None).ConfigureAwait(false);
-                await args.DeadLetterMessageAsync(args.Message, "MaxDeliveryCountExceeded", ex.Message, CancellationToken.None).ConfigureAwait(false);
-            }
-            else
-            {
-                await args.AbandonMessageAsync(args.Message, cancellationToken: CancellationToken.None).ConfigureAwait(false);
-            }
+            await HandleUnexpectedFailureAsync(args, workItem.TaskId, -32603, ex.Message).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Distinguishes why a durable tool invocation observed an <see cref="OperationCanceledException"/>.
+    /// Extracted as a pure function so the classification logic - the exact source of the "client
+    /// cancellation misclassified as a failure" bug - can be unit tested without a live Service Bus
+    /// broker or receiver (see <c>ServiceBusTaskWorkerCancellationTests</c>).
+    /// </summary>
+    internal static CancellationCause ClassifyOperationCanceled(McpTaskStatus? currentTaskStatus, bool tokenCancellationRequested)
+    {
+        // Check the durable task's own recorded state first: if tasks/cancel already transitioned it to
+        // Cancelled, this is a clean, expected client-requested cancellation regardless of whether
+        // args.CancellationToken also happens to be cancelled (e.g. a client cancel racing shutdown).
+        if (currentTaskStatus == McpTaskStatus.Cancelled)
+        {
+            return CancellationCause.ClientRequested;
+        }
+
+        if (tokenCancellationRequested)
+        {
+            return CancellationCause.HostShutdownOrLockLoss;
+        }
+
+        return CancellationCause.Unexpected;
+    }
+
+    internal enum CancellationCause
+    {
+        ClientRequested,
+        HostShutdownOrLockLoss,
+        Unexpected,
+    }
+
+    private async Task HandleUnexpectedFailureAsync(ProcessMessageEventArgs args, string taskId, int errorCode, string errorMessage)
+    {
+        if (args.Message.DeliveryCount >= GetMaxDeliveryCountHint(args))
+        {
+            await _store.SetFailedAsync(taskId, ToErrorElement(errorCode, errorMessage), CancellationToken.None).ConfigureAwait(false);
+            await args.DeadLetterMessageAsync(args.Message, "MaxDeliveryCountExceeded", errorMessage, CancellationToken.None).ConfigureAwait(false);
+        }
+        else
+        {
+            await args.AbandonMessageAsync(args.Message, cancellationToken: CancellationToken.None).ConfigureAwait(false);
         }
     }
 

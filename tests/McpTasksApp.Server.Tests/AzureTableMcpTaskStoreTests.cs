@@ -249,4 +249,62 @@ public class AzureTableMcpTaskStoreTests : IClassFixture<TableStorageFixture>
 
         Assert.Null(info);
     }
+
+    [SkippableFact]
+    public async Task SetInputRequestsAsync_TaskAlreadyCancelled_DoesNotResurrectToInputRequired()
+    {
+        // Regression test: a durable tool can reach its approval gate (RequestApprovalAsync ->
+        // SetInputRequestsAsync) after the client already called tasks/cancel concurrently. The task's
+        // Cancelled status must not be clobbered back to input_required.
+        Skip.IfNot(_fixture.IsAvailable, TableStorageFixture.SkipReason);
+        var store = CreateStore();
+        var created = await store.CreateTaskAsync("generate_compliance_report", "{}");
+        var cancelled = await store.SetCancelledAsync(created.TaskId);
+        Assert.True(cancelled);
+
+        await store.SetInputRequestsAsync(created.TaskId, new Dictionary<string, InputRequest>
+        {
+            ["approval-1"] = new InputRequest { Method = "elicitation/create", Params = JsonSerializer.SerializeToElement(new { }) },
+        });
+
+        var final = await store.GetTaskAsync(created.TaskId);
+        Assert.Equal(McpTaskStatus.Cancelled, final!.Status);
+    }
+
+    [SkippableFact]
+    public async Task ResolveInputRequestsAsync_TaskCancelledAfterRequest_DoesNotResurrectToWorking()
+    {
+        // Regression test: a client can submit tasks/update to resolve an approval at the same moment the
+        // task transitions to a terminal state (e.g. cancelled, or expired/failed via another path). The
+        // resolution must be dropped rather than reviving the task back to working/input_required.
+        Skip.IfNot(_fixture.IsAvailable, TableStorageFixture.SkipReason);
+        var store = CreateStore();
+        var created = await store.CreateTaskAsync("generate_compliance_report", "{}");
+        await store.SetInputRequestsAsync(created.TaskId, new Dictionary<string, InputRequest>
+        {
+            ["approval-1"] = new InputRequest { Method = "elicitation/create", Params = JsonSerializer.SerializeToElement(new { }) },
+        });
+
+        var cancelled = await store.SetCancelledAsync(created.TaskId);
+        Assert.True(cancelled);
+
+        await store.ResolveInputRequestsAsync(created.TaskId, new Dictionary<string, InputResponse>
+        {
+            ["approval-1"] = new InputResponse { RawValue = JsonSerializer.SerializeToElement(new { action = "accept" }) },
+        });
+
+        var final = await store.GetTaskAsync(created.TaskId);
+        Assert.Equal(McpTaskStatus.Cancelled, final!.Status);
+    }
+
+    [SkippableFact]
+    public async Task SetInputRequestsAsync_UnknownTaskId_Throws()
+    {
+        Skip.IfNot(_fixture.IsAvailable, TableStorageFixture.SkipReason);
+        var store = CreateStore();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.SetInputRequestsAsync(
+            Guid.NewGuid().ToString("N"),
+            new Dictionary<string, InputRequest> { ["approval-1"] = new InputRequest { Method = "elicitation/create", Params = JsonSerializer.SerializeToElement(new { }) } }));
+    }
 }
